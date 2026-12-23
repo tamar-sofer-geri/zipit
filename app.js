@@ -85,7 +85,7 @@ function migrateState(state){
     delete state.trip.location;
     changed = true;
   }
-  if (state.trip && state.trip.tripTypes && state.trip.destination === undefined){
+  if (state.trip && state.trip.tripTypes && state.trip.destination === undefined && !Array.isArray(state.trip.destinations)){
     var foundDest = state.trip.tripTypes.filter(function(k){ return DEST_KEYS.indexOf(k) !== -1; })[0];
     state.trip.destination = foundDest || '';
     state.trip.tripTypes = state.trip.tripTypes.filter(function(k){ return DEST_KEYS.indexOf(k) === -1; });
@@ -93,12 +93,17 @@ function migrateState(state){
   }
 
   (state.savedPlans || []).forEach(function(plan){
-    if (plan.tripTypes && plan.destination === undefined){
+    if (plan.tripTypes && plan.destination === undefined && !Array.isArray(plan.destinations)){
       var pd = plan.tripTypes.filter(function(k){ return DEST_KEYS.indexOf(k) !== -1; })[0];
       plan.destination = pd || '';
       plan.tripTypes = plan.tripTypes.filter(function(k){ return DEST_KEYS.indexOf(k) === -1; });
       changed = true;
     }
+  });
+
+  if (state.trip && normalizeDestinations(state.trip)) changed = true;
+  (state.savedPlans || []).forEach(function(plan){
+    if (normalizeDestinations(plan)) changed = true;
   });
 
   if (state.categories && state.categories.indexOf('Other') !== -1 && state.categories.indexOf('Other') !== state.categories.length - 1){
@@ -113,6 +118,66 @@ function migrateState(state){
     changed = true;
   }
 
+  return changed;
+}
+
+// A trip (or saved trip) holds an ordered list of destination keys plus how
+// many of its days each one gets; the per-destination days always add up to
+// the overall trip length. Legacy data had a single `destination` string.
+function allocateDays(keys, weights, total){
+  var wsum = weights.reduce(function(a, b){ return a + b; }, 0) || keys.length;
+  var shares = weights.map(function(w){ return (wsum ? w / wsum : 1 / keys.length) * total; });
+  var alloc = shares.map(Math.floor);
+  var rest = total - alloc.reduce(function(a, b){ return a + b; }, 0);
+  var order = shares.map(function(sh, i){ return i; }).sort(function(a, b){
+    return (shares[b] - Math.floor(shares[b])) - (shares[a] - Math.floor(shares[a])) || a - b;
+  });
+  for (var n = 0; n < rest; n++) alloc[order[n % order.length]]++;
+  var min = total >= keys.length ? 1 : 0;
+  alloc.forEach(function(v, i){
+    while (alloc[i] < min){
+      var donor = -1;
+      alloc.forEach(function(x, j){ if (j !== i && x > min && (donor === -1 || x > alloc[donor])) donor = j; });
+      if (donor === -1) break;
+      alloc[donor]--; alloc[i]++;
+    }
+  });
+  var out = {};
+  keys.forEach(function(k, i){ out[k] = alloc[i]; });
+  return out;
+}
+
+function fixDestDays(o){
+  var keys = o.destinations;
+  var prev = (o.destDays && typeof o.destDays === 'object') ? o.destDays : {};
+  var total = parseInt(o.days, 10) || 7;
+  var out = {};
+  if (keys.length){
+    var known = keys.filter(function(k){ return prev[k] > 0; }).map(function(k){ return prev[k]; });
+    var avg = known.length ? known.reduce(function(a, b){ return a + b; }, 0) / known.length : 1;
+    out = allocateDays(keys, keys.map(function(k){ return prev[k] > 0 ? prev[k] : avg; }), total);
+  }
+  var same = Object.keys(out).length === Object.keys(prev).length && Object.keys(out).every(function(k){ return prev[k] === out[k]; });
+  o.destDays = out;
+  return !same;
+}
+
+function normalizeDestinations(o){
+  var changed = false;
+  if (Array.isArray(o.destinations)){
+    // A non-empty legacy value beside a destinations list means an older copy
+    // of the app (not yet refreshed) picked a destination after this one did.
+    if (typeof o.destination === 'string' && o.destination && o.destinations.indexOf(o.destination) === -1){
+      o.destinations = [o.destination];
+      o.destDays = {};
+      changed = true;
+    }
+  } else {
+    o.destinations = o.destination ? [o.destination] : [];
+    changed = true;
+  }
+  if ('destination' in o){ delete o.destination; changed = true; }
+  if (fixDestDays(o)) changed = true;
   return changed;
 }
 
@@ -134,7 +199,8 @@ var trip, manualOverrides, packed, extraItems, collapsedPlan, collapsedBaseList;
 var openMore = {};
 
 function rehydrateFromState(){
-  trip = STATE.trip || { startDate: '', days: 7, destination: '', tripTypes: [] };
+  migrateState(STATE);
+  trip = STATE.trip || { startDate: '', days: 7, destinations: [], destDays: {}, tripTypes: [] };
   if (trip.startDate === undefined) trip.startDate = '';
   manualOverrides = STATE.manualOverrides || {};
   packed = STATE.packed || {};
@@ -443,6 +509,14 @@ function formatTempRange(lowF, highF){
   return lowF + '°–' + highF + '°F';
 }
 
+function formatShortRange(a, b){
+  var o = { month: 'short', day: 'numeric' };
+  var start = a.toLocaleDateString(undefined, o);
+  if (a.getTime() === b.getTime()) return start;
+  var sameMonth = a.getMonth() === b.getMonth() && a.getFullYear() === b.getFullYear();
+  return start + '–' + (sameMonth ? String(b.getDate()) : b.toLocaleDateString(undefined, o));
+}
+
 // ---------- Weather & packing tips ----------
 // Free, keyless weather via Open-Meteo (open-meteo.com) — no account needed,
 // fits this app's no-sign-in model. Built-in destinations get hardcoded
@@ -464,7 +538,7 @@ var lastAutoWeatherKey = null;
 var weatherFetchToken = 0;
 
 function weatherKey(){
-  return trip.destination + '|' + trip.startDate + '|' + trip.days;
+  return trip.destinations.map(function(k){ return k + ':' + (trip.destDays[k] || 0); }).join(',') + '|' + trip.startDate + '|' + trip.days;
 }
 
 function isoDate(d){
@@ -512,10 +586,10 @@ function geocodeDestination(label){
   });
 }
 
-function resolveDestinationPlace(){
-  var known = KNOWN_DESTINATION_COORDS[trip.destination];
+function resolveDestinationPlace(key){
+  var known = KNOWN_DESTINATION_COORDS[key];
   if (known) return Promise.resolve(known);
-  return geocodeDestination(tagLabel(trip.destination));
+  return geocodeDestination(tagLabel(key));
 }
 
 function fetchForecastOutlook(lat, lon, startISO, endISO){
@@ -579,23 +653,36 @@ function fetchHistoricalOutlook(lat, lon, startISO, days){
   });
 }
 
-function getWeatherOutlook(){
-  return resolveDestinationPlace().then(function(place){
-    if (!place) return { error: 'place' };
-    var today = new Date(); today.setHours(0, 0, 0, 0);
-    var startDate = parseISODate(trip.startDate);
-    var daysFromToday = Math.round((startDate - today) / 86400000);
-    var outlookPromise;
-    if (daysFromToday >= 0 && daysFromToday <= 15){
-      var forecastEnd = addDaysToDate(startDate, Math.max(0, Math.min(trip.days - 1, 15 - daysFromToday)));
-      outlookPromise = fetchForecastOutlook(place.lat, place.lon, trip.startDate, isoDate(forecastEnd));
-    } else {
-      outlookPromise = fetchHistoricalOutlook(place.lat, place.lon, trip.startDate, trip.days);
-    }
-    return outlookPromise.then(function(outlook){
-      return outlook ? { place: place, outlook: outlook } : { error: 'weather' };
+function outlookForWindow(place, startISO, days){
+  var today = new Date(); today.setHours(0, 0, 0, 0);
+  var startDate = parseISODate(startISO);
+  var daysFromToday = Math.round((startDate - today) / 86400000);
+  if (daysFromToday >= 0 && daysFromToday <= 15){
+    var forecastEnd = addDaysToDate(startDate, Math.max(0, Math.min(days - 1, 15 - daysFromToday)));
+    return fetchForecastOutlook(place.lat, place.lon, startISO, isoDate(forecastEnd));
+  }
+  return fetchHistoricalOutlook(place.lat, place.lon, startISO, days);
+}
+
+function weatherForDestination(key, startISO, days){
+  return resolveDestinationPlace(key).then(function(place){
+    if (!place) return { key: key, error: 'place' };
+    return outlookForWindow(place, startISO, days).then(function(outlook){
+      return outlook ? { key: key, place: place, outlook: outlook, startISO: startISO, days: days } : { key: key, error: 'weather' };
     });
-  }).catch(function(){ return { error: 'network' }; });
+  }).catch(function(){ return { key: key, error: 'network' }; });
+}
+
+// One result per destination, each for its own slice of the trip's dates
+// (destinations are visited in the order they're listed).
+function getWeatherOutlook(){
+  var offset = 0;
+  return Promise.all(trip.destinations.map(function(key){
+    var allotted = trip.destinations.length > 1 ? (trip.destDays[key] || 0) : trip.days;
+    var startISO = isoDate(addDaysToDate(parseISODate(trip.startDate), offset));
+    offset += allotted;
+    return weatherForDestination(key, startISO, Math.max(1, allotted));
+  }));
 }
 
 function buildPackingTips(outlook){
@@ -621,6 +708,60 @@ function buildPackingTips(outlook){
   return tips;
 }
 
+function hasExtraNamed(name){
+  var n = name.trim().toLowerCase();
+  return extraItems.some(function(it){ return it.name.trim().toLowerCase() === n; });
+}
+
+function renderWeatherBlock(r, multi){
+  var block = el('div', { class: 'weather-block' });
+  if (r.error === 'place'){
+    block.appendChild(el('p', { class: 'confirm-message', text: 'Couldn’t find "' + tagLabel(r.key) + '" on the map. You can still pack by trip type as usual.' }));
+    return block;
+  }
+  if (r.error){
+    block.appendChild(el('p', { class: 'confirm-message', text: (multi ? tagLabel(r.key) + ': ' : '') + 'Couldn’t reach the weather service right now — try again in a bit.' }));
+    return block;
+  }
+  var place = r.place, outlook = r.outlook;
+  var placeLabel = place.name + (place.admin1 && place.admin1 !== place.name ? ', ' + place.admin1 : '') + (place.country ? ', ' + place.country : '');
+  var endLabel = r.days > 1 ? formatTripDate(isoDate(addDaysToDate(parseISODate(r.startISO), r.days - 1))) : null;
+  var datesText = formatTripDate(r.startISO) + (endLabel ? ' – ' + endLabel : '') +
+    (multi ? ' · ' + r.days + ' day' + (r.days === 1 ? '' : 's') : '');
+
+  block.appendChild(el('div', { class: 'weather-summary' }, [
+    el('div', { class: 'weather-place', text: placeLabel }),
+    el('div', { class: 'weather-dates', text: datesText }),
+    el('div', { class: 'weather-mode', text: outlook.mode === 'forecast' ? 'Forecast' : 'Typical for these dates, based on recent years' }),
+    el('div', { class: 'weather-stats' }, [
+      (outlook.highF != null && outlook.lowF != null) ? el('span', { class: 'weather-stat', text: '🌡️ ' + formatTempRange(outlook.lowF, outlook.highF) }) : null,
+      outlook.rainPct != null ? el('span', { class: 'weather-stat', text: '☔ ' + outlook.rainPct + '%' }) : null,
+      outlook.windMph != null ? el('span', { class: 'weather-stat', text: '💨 ' + outlook.windMph + ' mph' }) : null
+    ])
+  ]));
+
+  var tipsList = el('ul', { class: 'weather-tips' });
+  buildPackingTips(outlook).forEach(function(tip){
+    var row = el('li', { class: 'weather-tip' }, [ el('span', { text: tip.text }) ]);
+    if (tip.add){
+      var already = hasExtraNamed(tip.add);
+      var btn = el('button', {
+        class: 'btn ghost weather-add-btn', type: 'button', text: already ? 'Added ✓' : '+ Add',
+        onclick: function(e){
+          if (!hasExtraNamed(tip.add)) addExtraItem(tip.add);
+          e.target.textContent = 'Added ✓';
+          e.target.disabled = true;
+        }
+      });
+      if (already) btn.disabled = true;
+      row.appendChild(btn);
+    }
+    tipsList.appendChild(row);
+  });
+  block.appendChild(tipsList);
+  return block;
+}
+
 function renderWeatherDialog(state){
   var dialog = document.getElementById('weather-dialog');
   if (!dialog) return;
@@ -634,42 +775,12 @@ function renderWeatherDialog(state){
 
   if (state === 'loading'){
     body.appendChild(el('p', { class: 'confirm-message', text: 'Checking the weather…' }));
-  } else if (state.error === 'place'){
-    body.appendChild(el('p', { class: 'confirm-message', text: 'Couldn’t find "' + tagLabel(trip.destination) + '" on the map. You can still pack by trip type as usual.' }));
-  } else if (state.error){
-    body.appendChild(el('p', { class: 'confirm-message', text: 'Couldn’t reach the weather service right now — try again in a bit.' }));
   } else {
-    var place = state.place, outlook = state.outlook;
-    var placeLabel = place.name + (place.admin1 && place.admin1 !== place.name ? ', ' + place.admin1 : '') + (place.country ? ', ' + place.country : '');
-    var endLabel = trip.days > 1 ? formatTripDate(isoDate(addDaysToDate(parseISODate(trip.startDate), trip.days - 1))) : null;
-
-    body.appendChild(el('div', { class: 'weather-summary' }, [
-      el('div', { class: 'weather-place', text: placeLabel }),
-      el('div', { class: 'weather-dates', text: formatTripDate(trip.startDate) + (endLabel ? ' – ' + endLabel : '') }),
-      el('div', { class: 'weather-mode', text: outlook.mode === 'forecast' ? 'Forecast' : 'Typical for these dates, based on recent years' }),
-      el('div', { class: 'weather-stats' }, [
-        (outlook.highF != null && outlook.lowF != null) ? el('span', { class: 'weather-stat', text: '🌡️ ' + formatTempRange(outlook.lowF, outlook.highF) }) : null,
-        outlook.rainPct != null ? el('span', { class: 'weather-stat', text: '☔ ' + outlook.rainPct + '%' }) : null,
-        outlook.windMph != null ? el('span', { class: 'weather-stat', text: '💨 ' + outlook.windMph + ' mph' }) : null
-      ])
-    ]));
-
-    var tipsList = el('ul', { class: 'weather-tips' });
-    buildPackingTips(outlook).forEach(function(tip){
-      var row = el('li', { class: 'weather-tip' }, [ el('span', { text: tip.text }) ]);
-      if (tip.add){
-        row.appendChild(el('button', {
-          class: 'btn ghost weather-add-btn', type: 'button', text: '+ Add',
-          onclick: function(e){
-            addExtraItem(tip.add);
-            e.target.textContent = 'Added ✓';
-            e.target.disabled = true;
-          }
-        }));
-      }
-      tipsList.appendChild(row);
-    });
-    body.appendChild(tipsList);
+    var multi = state.length > 1;
+    if (multi){
+      body.appendChild(el('p', { class: 'weather-note', text: 'Your trip has more than one destination, so each one below covers just the days you set for it.' }));
+    }
+    state.forEach(function(r){ body.appendChild(renderWeatherBlock(r, multi)); });
   }
 
   dialog.appendChild(body);
@@ -682,7 +793,7 @@ function renderWeatherDialog(state){
 
 function openWeatherDialog(forceRefresh){
   var dialog = document.getElementById('weather-dialog');
-  if (!dialog || !trip.startDate || !trip.destination) return;
+  if (!dialog || !trip.startDate || !trip.destinations.length) return;
   var key = weatherKey();
   if (!forceRefresh && weatherCache && weatherCache.key === key){
     renderWeatherDialog(weatherCache.data);
@@ -700,24 +811,31 @@ function openWeatherDialog(forceRefresh){
 }
 
 function maybeAutoShowWeather(){
-  if (!trip.startDate || !trip.destination) return;
+  if (!trip.startDate || !trip.destinations.length) return;
   var key = weatherKey();
   if (key === lastAutoWeatherKey) return;
   lastAutoWeatherKey = key;
   openWeatherDialog(false);
 }
 
-function baseQty(item){
+function baseQty(item, days){
+  if (days == null) days = trip.days;
   if (item.mode === 'fixed') return item.qty;
-  if (item.mode === 'perWeek') return Math.ceil((item.rate || 0) * (trip.days / 7));
-  return Math.ceil((item.rate || 0) * trip.days);
+  if (item.mode === 'perWeek') return Math.ceil((item.rate || 0) * (days / 7));
+  return Math.ceil((item.rate || 0) * days);
 }
 
 function computeItem(item){
   var tags = item.tags || [];
-  var destMatch = trip.destination && tags.indexOf(trip.destination) !== -1;
+  var matchedDests = trip.destinations.filter(function(k){ return tags.indexOf(k) !== -1; });
   var typeMatch = trip.tripTypes.some(function(t){ return tags.indexOf(t) !== -1; });
-  var qty = (destMatch || typeMatch) ? baseQty(item) : 0;
+  var days = trip.days;
+  // With several destinations, an item that's needed only because of the
+  // places it's tagged for scales by the days spent in those places.
+  if (!typeMatch && matchedDests.length && trip.destinations.length > 1){
+    days = matchedDests.reduce(function(sum, k){ return sum + (trip.destDays[k] || 0); }, 0);
+  }
+  var qty = (matchedDests.length || typeMatch) ? baseQty(item, days) : 0;
   if (manualOverrides.hasOwnProperty(item.id)) qty = manualOverrides[item.id];
   if (qty < 0) qty = 0;
   return { qty: qty };
@@ -729,7 +847,9 @@ function syncActivePlan(){
   if (!active) return;
   active.startDate = trip.startDate;
   active.days = trip.days;
-  active.destination = trip.destination;
+  active.destinations = trip.destinations.slice();
+  active.destDays = JSON.parse(JSON.stringify(trip.destDays));
+  delete active.destination;
   active.tripTypes = trip.tripTypes.slice();
   active.packed = JSON.parse(JSON.stringify(packed));
   active.manualOverrides = JSON.parse(JSON.stringify(manualOverrides));
@@ -748,6 +868,7 @@ function setStartDate(value){
 
 function setDays(n){
   trip.days = Math.max(1, Math.min(60, n || 1));
+  fixDestDays(trip);
   persist();
   syncActivePlan();
   renderPlans();
@@ -764,19 +885,58 @@ function toggleTripType(key, on){
   renderPlan();
 }
 
-function setDestination(key){
-  trip.destination = key;
+function toggleDestination(key, on){
+  var wasEmpty = trip.destinations.length === 0;
+  var idx = trip.destinations.indexOf(key);
+  if (on && idx === -1) trip.destinations.push(key);
+  else if (!on && idx !== -1) trip.destinations.splice(idx, 1);
+  fixDestDays(trip);
   persist();
   syncActivePlan();
   renderPlans();
   renderPlan();
-  maybeAutoShowWeather();
+  // Only pop the weather up when the first destination is picked, not each
+  // time another one is added to a trip that already has some.
+  if (on && wasEmpty) maybeAutoShowWeather();
+}
+
+// Moves one day to/from this destination; the days always stay summing to
+// the trip length, so the change comes out of (or goes into) another stop.
+function stepDestDays(key, dir){
+  var keys = trip.destinations, i = keys.indexOf(key);
+  if (i === -1 || keys.length < 2) return;
+  var d = trip.destDays, min = trip.days >= keys.length ? 1 : 0;
+  var others = [];
+  for (var n = 1; n < keys.length; n++) others.push(keys[(i + n) % keys.length]);
+  if (dir > 0){
+    var donor = others.filter(function(o){ return d[o] > min; })[0];
+    if (!donor) return;
+    d[donor]--; d[key]++;
+  } else {
+    if (d[key] <= min) return;
+    d[key]--; d[others[0]]++;
+  }
+  persist();
+  syncActivePlan();
+  renderPlans();
+  renderPlan();
+}
+
+function moveDestination(key, dir){
+  var t = trip.destinations, i = t.indexOf(key), j = i + dir;
+  if (i === -1 || j < 0 || j >= t.length) return;
+  var tmp = t[i]; t[i] = t[j]; t[j] = tmp;
+  persist();
+  syncActivePlan();
+  renderPlans();
+  renderPlan();
 }
 
 function addDestination(onAdded){
   showPrompt('Add a destination', '', 'e.g. Portugal', function(name){
     var key = 'dest' + Math.random().toString(36).slice(2, 8);
     STATE.destinations.push({ key: key, label: name, note: '' });
+    renderBaseList();
     onAdded(key);
   });
 }
@@ -789,8 +949,15 @@ function deleteDestination(key){
     STATE.items.forEach(function(it){
       if (it.tags) it.tags = it.tags.filter(function(t){ return t !== key; });
     });
+    [trip].concat(STATE.savedPlans).forEach(function(o){
+      o.destinations = (o.destinations || []).filter(function(k){ return k !== key; });
+      if (o.destDays) delete o.destDays[key];
+      fixDestDays(o);
+    });
     persist();
     renderBaseList();
+    renderPlans();
+    renderPlan();
   });
 }
 
@@ -1137,7 +1304,8 @@ function currentPlanSnapshot(name){
     name: name,
     startDate: trip.startDate,
     days: trip.days,
-    destination: trip.destination,
+    destinations: trip.destinations.slice(),
+    destDays: JSON.parse(JSON.stringify(trip.destDays)),
     tripTypes: trip.tripTypes.slice(),
     packed: JSON.parse(JSON.stringify(packed)),
     manualOverrides: JSON.parse(JSON.stringify(manualOverrides)),
@@ -1162,7 +1330,9 @@ function loadPlan(id){
   if (!plan) return;
   trip.startDate = plan.startDate || '';
   trip.days = plan.days;
-  trip.destination = plan.destination || '';
+  trip.destinations = (plan.destinations || []).slice();
+  trip.destDays = JSON.parse(JSON.stringify(plan.destDays || {}));
+  fixDestDays(trip);
   trip.tripTypes = plan.tripTypes.slice();
   packed = JSON.parse(JSON.stringify(plan.packed));
   manualOverrides = JSON.parse(JSON.stringify(plan.manualOverrides));
@@ -1181,7 +1351,8 @@ function loadPlan(id){
 function newPlan(){
   trip.startDate = '';
   trip.days = 7;
-  trip.destination = '';
+  trip.destinations = [];
+  trip.destDays = {};
   trip.tripTypes = [];
   packed = {};
   manualOverrides = {};
@@ -1258,23 +1429,53 @@ function renderPlan(){
   ]);
   panel.appendChild(daysField);
 
-  var destSelect = el('select', { class: 'select-field' });
-  destSelect.appendChild(el('option', { value: '', text: 'None' }));
+  var destGroup = el('div', { class: 'checkbox-group' });
   STATE.destinations.forEach(function(d){
-    var o = el('option', { value: d.key, text: d.label });
-    if (trip.destination === d.key) o.setAttribute('selected', '');
-    destSelect.appendChild(o);
+    var cbId = 'dest-' + d.key;
+    var cb = el('input', { type: 'checkbox', id: cbId });
+    cb.checked = trip.destinations.indexOf(d.key) !== -1;
+    cb.addEventListener('change', function(){ toggleDestination(d.key, cb.checked); });
+    destGroup.appendChild(el('label', { class: 'checkbox-label', for: cbId, title: d.note }, [
+      cb, document.createTextNode(d.label)
+    ]));
   });
-  destSelect.appendChild(el('option', { value: '__new__', text: 'New…' }));
-  destSelect.addEventListener('change', function(){
-    if (destSelect.value === '__new__'){
-      addDestination(function(key){ setDestination(key); });
-      renderPlan();
-      return;
-    }
-    setDestination(destSelect.value);
-  });
-  panel.appendChild(el('div', { class: 'field' }, [ el('label', { text: 'Destination' }), destSelect ]));
+  destGroup.appendChild(el('button', {
+    class: 'link-btn', type: 'button', text: '+ New…',
+    onclick: function(){ addDestination(function(key){ toggleDestination(key, true); }); }
+  }));
+  panel.appendChild(el('div', { class: 'field' }, [ el('label', { text: 'Destination' }), destGroup ]));
+
+  if (trip.destinations.length > 1){
+    var splitMin = trip.days >= trip.destinations.length ? 1 : 0;
+    var split = el('div', { class: 'dest-split' });
+    var offset = 0;
+    trip.destinations.forEach(function(key, i){
+      var n = trip.destDays[key] || 0;
+      var range = '';
+      if (trip.startDate && n > 0){
+        var from = addDaysToDate(parseISODate(trip.startDate), offset);
+        range = formatShortRange(from, addDaysToDate(from, n - 1));
+      }
+      offset += n;
+      var canPlus = trip.destinations.some(function(o){ return o !== key && trip.destDays[o] > splitMin; });
+      var minus = el('button', { type: 'button', text: '−', title: 'Fewer days here', onclick: function(){ stepDestDays(key, -1); } });
+      var plus = el('button', { type: 'button', text: '+', title: 'More days here', onclick: function(){ stepDestDays(key, 1); } });
+      if (n <= splitMin) minus.disabled = true;
+      if (!canPlus) plus.disabled = true;
+      var nameCol = el('div', { class: 'dest-split-name' }, [ el('span', { text: tagLabel(key) }) ]);
+      if (range) nameCol.appendChild(el('span', { class: 'dest-split-range', text: range }));
+      split.appendChild(el('div', { class: 'dest-split-row' }, [
+        nameCol,
+        el('div', { class: 'stepper' }, [ minus, el('input', { type: 'number', value: n, readonly: '', 'aria-label': 'Days in ' + tagLabel(key) }), plus ]),
+        i > 0
+          ? el('button', { class: 'dest-move-btn', type: 'button', text: '↑', title: 'Visit this one earlier', onclick: function(){ moveDestination(key, -1); } })
+          : el('span', { class: 'dest-move-btn dest-move-spacer' })
+      ]));
+    });
+    panel.appendChild(el('div', { class: 'field' }, [
+      el('label', { text: 'Days in each destination (of ' + trip.days + ')' }), split
+    ]));
+  }
 
   var typeGroup = el('div', { class: 'checkbox-group' });
   STATE.tripTypes.forEach(function(t){
@@ -1288,7 +1489,7 @@ function renderPlan(){
   });
   panel.appendChild(el('div', { class: 'field' }, [ el('label', { text: 'Trip type' }), typeGroup ]));
 
-  if (trip.startDate && trip.destination){
+  if (trip.startDate && trip.destinations.length){
     panel.appendChild(el('button', {
       class: 'btn ghost weather-open-btn', type: 'button', text: '🌦️ Weather & packing tips',
       onclick: function(){ openWeatherDialog(false); }
@@ -1297,8 +1498,7 @@ function renderPlan(){
 
   view.appendChild(panel);
 
-  var activeTags = trip.tripTypes.slice();
-  if (trip.destination) activeTags.unshift(trip.destination);
+  var activeTags = trip.destinations.concat(trip.tripTypes);
   if (activeTags.length){
     var strip = el('div', { class: 'rule-strip' });
     activeTags.forEach(function(key){
@@ -1768,7 +1968,7 @@ function renderPlans(){
     var packedCount = Object.keys(plan.packed).filter(function(k){ return plan.packed[k]; }).length;
     var meta = plan.days + ' day' + (plan.days === 1 ? '' : 's');
     if (plan.startDate) meta = formatTripDate(plan.startDate) + ' · ' + meta;
-    var planTags = (plan.destination ? [plan.destination] : []).concat(plan.tripTypes);
+    var planTags = (plan.destinations || []).concat(plan.tripTypes);
     if (planTags.length) meta += ' · ' + planTags.map(tagLabel).join(', ');
 
     var card = el('div', {
